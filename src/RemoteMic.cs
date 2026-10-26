@@ -119,7 +119,11 @@ class RemoteMic {
 
     // ===== BLE =====
     static BluetoothLEDevice device;
-    static GattCharacteristic chCmd;
+    static GattDeviceService atvvService;
+    static GattCharacteristic chCmd, chCtl, chAud;
+    static object ctlEventToken, audioEventToken;
+    static readonly AtvvConnectionState bleState = new AtvvConnectionState();
+    static readonly SemaphoreSlim bleWake = new SemaphoreSlim(0, 1);
     static bool hotkeyEnabled = Environment.GetEnvironmentVariable("REMOTEMIC_HOTKEY") != "0";
     static bool dumpEnabled = Environment.GetEnvironmentVariable("REMOTEMIC_DUMP") == "1";
 
@@ -134,7 +138,7 @@ class RemoteMic {
 
         // 1. connect BLE  (match by device name "MI RC" so it works across remotes/machines;
         //                   fall back to a known MAC prefix)
-        Console.Write("[1/4] connecting to remote...");
+        Console.Write("[1/3] connecting to remote...");
         var sel = BluetoothLEDevice.GetDeviceSelector();
         var devs = await AsT(DeviceInformation.FindAllAsync(sel));
         var di = devs.FirstOrDefault(d => d.Name.IndexOf("MI RC", StringComparison.OrdinalIgnoreCase) >= 0)
@@ -147,37 +151,11 @@ class RemoteMic {
         }
         device = await AsT(BluetoothLEDevice.FromIdAsync(di.Id));
         if (device == null) { Console.WriteLine(" FromIdAsync failed"); return; }
+        // C#5 csc cannot attach WinRT events with +=.
+        HookEvent(device, "add_ConnectionStatusChanged", new TypedEventHandler<BluetoothLEDevice, object>(ConnectionChanged));
         Console.WriteLine(" OK (" + di.Name + ")");
 
-        // 2. GATT setup (retry: service enumeration can be empty if BLE not ready)
-        Console.Write("[2/4] setting up ATVV service...");
-        GattDeviceService svc = null;
-        GattCharacteristic cmd = null, chAud = null, chCtl = null;
-        for (int attempt = 0; attempt < 5; attempt++) {
-            var svcRes = await AsT(device.GetGattServicesAsync(BluetoothCacheMode.Uncached));
-            svc = svcRes.Services.FirstOrDefault(s => s.Uuid == SVC);
-            if (svc != null) {
-                var chRes = await AsT(svc.GetCharacteristicsAsync(BluetoothCacheMode.Uncached));
-                cmd = chRes.Characteristics.FirstOrDefault(c => c.Uuid == C_CMD);
-                chAud = chRes.Characteristics.FirstOrDefault(c => c.Uuid == C_AUD);
-                chCtl = chRes.Characteristics.FirstOrDefault(c => c.Uuid == C_CTL);
-                if (cmd != null && chAud != null && chCtl != null) break;
-            }
-            Console.Write(" retry " + (attempt + 1) + "/5...");
-            await Task.Delay(1000);
-        }
-        if (svc == null) throw new Exception("ATVV service not found after 5 retries");
-        if (cmd == null || chAud == null || chCtl == null)
-            throw new Exception("ATVV characteristics not found after 5 retries");
-        chCmd = cmd;
-        HookEvent(chCtl, MakeCtlHandler());
-        HookEvent(chAud, MakeAudioHandler());
-        await AsT(chCtl.WriteClientCharacteristicConfigurationDescriptorAsync(GattClientCharacteristicConfigurationDescriptorValue.Notify));
-        await AsT(chAud.WriteClientCharacteristicConfigurationDescriptorAsync(GattClientCharacteristicConfigurationDescriptorValue.Notify));
-        Console.WriteLine(" OK");
-
-        // 3. open CABLE
-        Console.Write("[3/4] opening VB-Cable Input...");
+        Console.Write("[2/3] opening VB-Cable Input...");
         streamer = new WaveStreamer();
         if (!streamer.Start("CABLE Input", SR)) {
             Console.WriteLine(" CABLE not found!");
@@ -191,107 +169,239 @@ class RemoteMic {
         else
             Console.WriteLine("[DEV] CABLE Output not found — set system default capture to CABLE Output manually");
 
-        // 4. ATVV handshake
-        Console.Write("[4/4] ATVV handshake...");
+        Console.WriteLine("[3/3] setting up ATVV service and notifications...");
+        int attempt = 0;
+        bool announced = false;
+        while (true) {
+            if (!bleState.IsReady) {
+                int generation = bleState.Generation;
+                try {
+                    await SetupAtvv(generation);
+                    attempt = 0;
+                    Console.WriteLine("[BLE] ATVV ready (notifications subscribed, handshake complete)");
+                    if (!announced) {
+                        announced = true;
+                        Console.WriteLine(">> HOLD the voice button to talk. Release to stop.");
+                        Console.WriteLine(">> WeChat IME hotkey [RAlt + Comma] will be held for you.");
+                        Console.WriteLine(">> Set WeChat IME's mic to CABLE Output or the system default.");
+                        Console.WriteLine(">> Ctrl+C to exit.");
+                    }
+                } catch (Exception ex) {
+                    RequestBleRecovery("ATVV setup failed: " + ex.Message);
+                    ClearAtvv();
+                    attempt++;
+                    Console.WriteLine("[BLE] setup attempt " + attempt + " failed; retrying (remote asleep?)");
+                }
+                if (!bleState.IsReady) {
+                    await Task.Delay(attempt < 5 ? 1000 : 5000);
+                    continue;
+                }
+            }
+            await bleWake.WaitAsync(5000);
+            if (!bleState.IsReady) continue;
+            try { await WriteCmd(new byte[] { 0x0E, sessionId }); } // MIC_EXTEND
+            catch (Exception ex) { RequestBleRecovery("MIC_EXTEND failed: " + ex.Message); }
+        }
+    }
+
+    static void WakeBle() {
+        try { bleWake.Release(); } catch (SemaphoreFullException) { }
+    }
+
+    static void ConnectionChanged(BluetoothLEDevice sender, object args) {
+        var status = sender.ConnectionStatus;
+        Console.WriteLine("[BLE] connection -> " + status);
+        if (status == BluetoothConnectionStatus.Disconnected)
+            RequestBleRecovery("link lost");
+        else
+            WakeBle();
+    }
+
+    static void StopVoice() {
+        if (state == State.Talking && hotkeyEnabled)
+            keyQueue.Add(new KeyAction(KeyAction.VoiceRelease, null));
+        state = State.Idle;
+        audioPending.Clear();
+        dumpSamples = null;
+    }
+
+    static void RequestBleRecovery(string reason) {
+        lock (bleState.SyncRoot) {
+            bleState.Invalidate();
+            StopVoice();
+            sessionId = 0;
+            syncPending = false;
+        }
+        Console.WriteLine("[BLE] recovery required: " + reason);
+        WakeBle();
+    }
+
+    static void CheckGeneration(int generation) {
+        if (!bleState.IsCurrent(generation))
+            throw new InvalidOperationException("connection changed during ATVV setup");
+    }
+
+    static void CheckGatt(GattCommunicationStatus status, string operation) {
+        if (status != GattCommunicationStatus.Success)
+            throw new InvalidOperationException(operation + " returned " + status);
+    }
+
+    static async Task SetupAtvv(int generation) {
+        ClearAtvv();
+        CheckGeneration(generation);
+        var services = await AsT(device.GetGattServicesAsync(BluetoothCacheMode.Uncached));
+        var service = services.Services.FirstOrDefault(s => s.Uuid == SVC);
+        foreach (var other in services.Services) {
+            if (!Object.ReferenceEquals(other, service)) other.Dispose();
+        }
+        atvvService = service;
+        CheckGatt(services.Status, "service discovery");
+        CheckGeneration(generation);
+        if (service == null) throw new InvalidOperationException("ATVV service not found");
+
+        var characteristics = await AsT(service.GetCharacteristicsAsync(BluetoothCacheMode.Uncached));
+        CheckGatt(characteristics.Status, "characteristic discovery");
+        CheckGeneration(generation);
+        chCmd = characteristics.Characteristics.FirstOrDefault(c => c.Uuid == C_CMD);
+        chCtl = characteristics.Characteristics.FirstOrDefault(c => c.Uuid == C_CTL);
+        chAud = characteristics.Characteristics.FirstOrDefault(c => c.Uuid == C_AUD);
+        if (chCmd == null || chCtl == null || chAud == null)
+            throw new InvalidOperationException("ATVV characteristics not found");
+
+        var caps = new TaskCompletionSource<bool>();
+        ctlEventToken = HookEvent(chCtl, MakeCtlHandler(generation, caps));
+        audioEventToken = HookEvent(chAud, MakeAudioHandler(generation));
+        CheckGatt(await AsT(chCtl.WriteClientCharacteristicConfigurationDescriptorAsync(
+            GattClientCharacteristicConfigurationDescriptorValue.Notify)), "CTL notification subscription");
+        CheckGeneration(generation);
+        CheckGatt(await AsT(chAud.WriteClientCharacteristicConfigurationDescriptorAsync(
+            GattClientCharacteristicConfigurationDescriptorValue.Notify)), "audio notification subscription");
+        CheckGeneration(generation);
+
         await WriteCmd(new byte[] { 0x0A, 0x01, 0x00, 0x00, 0x03, 0x03 }); // GET_CAPS
+        if (await Task.WhenAny(caps.Task, Task.Delay(3000)) != caps.Task)
+            throw new TimeoutException("no CAPS notification after GET_CAPS");
+        CheckGeneration(generation);
         await Task.Delay(600);
+        CheckGeneration(generation);
         await WriteCmd(new byte[] { 0x0C, 0x00 }); // MIC_OPEN
         await Task.Delay(500);
-        Console.WriteLine(" ready");
+        if (!bleState.TryMarkReady(generation))
+            throw new InvalidOperationException("connection changed during ATVV handshake");
+    }
 
-        Console.WriteLine("===========================================================");
-        Console.WriteLine(">> HOLD the voice button to talk. Release to stop.");
-        Console.WriteLine(">> WeChat IME hotkey [RAlt + Comma] will be held for you.");
-        Console.WriteLine(">> Make sure WeChat IME's mic = system default = CABLE Output,");
-        Console.WriteLine("   OR per-app mic set to CABLE Output for wetype_server.exe.");
-        Console.WriteLine(">> Ctrl+C to exit.");
-        Console.WriteLine("===========================================================\n");
-
-        // keepalive loop
-        while (true) {
-            await Task.Delay(5000);
-            try { await WriteCmd(new byte[] { 0x0E, sessionId }); } catch { } // MIC_EXTEND (real session ID)
+    static void ClearAtvv() {
+        RemoveEvent(chCtl, ctlEventToken);
+        RemoveEvent(chAud, audioEventToken);
+        ctlEventToken = audioEventToken = null;
+        chCmd = chCtl = chAud = null;
+        if (atvvService != null) {
+            try { atvvService.Dispose(); }
+            catch (Exception ex) { Console.WriteLine("[BLE] service cleanup failed: " + ex.Message); }
+            atvvService = null;
         }
+    }
+
+    static void RemoveEvent(object characteristic, object token) {
+        if (characteristic == null || token == null) return;
+        try { InvokeEvent(characteristic, "remove_ValueChanged", token); }
+        catch (Exception ex) { Console.WriteLine("[BLE] event cleanup failed: " + ex.Message); }
     }
 
     static async Task IdleForever() {
         while (true) await Task.Delay(60000);
     }
 
-    static TypedEventHandler<GattCharacteristic, GattValueChangedEventArgs> MakeCtlHandler() {
+    static TypedEventHandler<GattCharacteristic, GattValueChangedEventArgs> MakeCtlHandler(int generation, TaskCompletionSource<bool> caps) {
         return (s, e) => {
-            var b = ToB(e.CharacteristicValue);
-            if (b.Length < 1) return;
-            byte op = b[0];
-            // AUDIO_START with HTT reason: byte1 == 0x03
-            if (op == 0x04 && b.Length >= 2 && b[1] == 0x03) {
-                // Voice button PRESSED (AUDIO_START with HTT reason)
-                sessionId = (b.Length >= 4) ? b[3] : (byte)0;
-                Console.WriteLine("\n[VOICE] >>> button PRESSED (HTT) -> hotkey DOWN, start streaming");
-                predictor = 0; stepIndex = 0; lastSample = 0; prevDecoded = 0; agcPeak = 1000;
-                syncPending = false; audioPending.Clear();
-                totalFramesPlayed = 0; sessionStart = DateTime.Now;
-                if (dumpEnabled) dumpSamples = new System.Collections.Generic.List<short>();
-                state = State.Talking;
-                if (hotkeyEnabled) keyQueue.Add(new KeyAction(KeyAction.VoiceHold, null)); else Console.WriteLine("[VOICE]    (hotkey DISABLED - audio only test)");
-            }
-            // AUDIO_STOP with HTT-release: byte1 == 0x02
-            else if (op == 0x00 && b.Length >= 2 && b[1] == 0x02) {
-                Console.WriteLine("[VOICE] <<< button RELEASED (HTT) -> hotkey UP, stop streaming" +
-                    (state == State.Talking ? "  (" + totalFramesPlayed + " frames, " + (DateTime.Now - sessionStart).TotalSeconds.ToString("0.0") + "s)" : ""));
-                state = State.Idle;
-                audioPending.Clear();
-                if (dumpEnabled && dumpSamples != null && dumpSamples.Count > 0) {
-                    string path = @"D:\Projects\RemoteMapper\rt_dump_" + DateTime.Now.ToString("HHmmss") + ".wav";
-                    WriteWav(path, dumpSamples.ToArray(), SR);
-                    Console.WriteLine("[DUMP] saved " + dumpSamples.Count + " samples -> " + path);
-                    dumpSamples = null;
-                }
-                if (hotkeyEnabled) keyQueue.Add(new KeyAction(KeyAction.VoiceRelease, null));
-            }
-            else if (op == 0x00 && b.Length >= 2 && b[1] == 0x00) {
-                Console.WriteLine("[VOICE] MIC_CLOSED");
-                state = State.Idle;
-                audioPending.Clear();
-            }
-            else if (op == 0x0B && b.Length >= 7) {
-                // CAPS_RESP: parse version, codec, frame size
-                int ver = (b[1] << 8) | b[2];
-                int fs = (b[5] << 8) | b[6];
-                if (fs > 0) frameSize = fs;
-                int codec = (b.Length >= 4) ? b[3] : 0;
-                Console.WriteLine("[ATVV] CAPS v" + ver + " codec=0x" + codec.ToString("X2") + " frame=" + frameSize);
-            }
-            else if (op == 0x0A && b.Length >= 7) {
-                // AUDIO_SYNC: decoder resets predictor/stepIndex before next frame
-                int pred = (b[4] << 8) | b[5];
-                if (pred >= 32768) pred -= 65536;
-                syncPredictor = pred;
-                syncStepIndex = b[6];
-                syncPending = true;
+            lock (bleState.SyncRoot) {
+                if (!bleState.IsCurrent(generation)) return;
+                HandleControl(ToB(e.CharacteristicValue), caps);
             }
         };
     }
 
-    static TypedEventHandler<GattCharacteristic, GattValueChangedEventArgs> MakeAudioHandler() {
-        return (s, e) => {
-            if (state != State.Talking) return;
-            var b = ToB(e.CharacteristicValue);
-            int fs = frameSize;
-            // Fast path: exact frame, no pending fragments, no sync — identical to original behavior
-            if (audioPending.Count == 0 && b.Length == fs && !syncPending) {
-                DecodeFrame(b, fs);
-                return;
+    static void HandleControl(byte[] b, TaskCompletionSource<bool> caps) {
+        if (b.Length < 1) return;
+        byte op = b[0];
+        // AUDIO_START with HTT reason: byte1 == 0x03
+        if (op == 0x04 && b.Length >= 2 && b[1] == 0x03) {
+            // Voice button PRESSED (AUDIO_START with HTT reason)
+            sessionId = (b.Length >= 4) ? b[3] : (byte)0;
+            if (state == State.Talking) return;
+            Console.WriteLine("\n[VOICE] >>> button PRESSED (HTT) -> hotkey DOWN, start streaming");
+            predictor = 0; stepIndex = 0; lastSample = 0; prevDecoded = 0; agcPeak = 1000;
+            syncPending = false; audioPending.Clear();
+            totalFramesPlayed = 0; sessionStart = DateTime.Now;
+            if (dumpEnabled) dumpSamples = new System.Collections.Generic.List<short>();
+            state = State.Talking;
+            if (hotkeyEnabled) keyQueue.Add(new KeyAction(KeyAction.VoiceHold, null)); else Console.WriteLine("[VOICE]    (hotkey DISABLED - audio only test)");
+        }
+        // AUDIO_STOP with HTT-release: byte1 == 0x02
+        else if (op == 0x00 && b.Length >= 2 && b[1] == 0x02) {
+            Console.WriteLine("[VOICE] <<< button RELEASED (HTT) -> hotkey UP, stop streaming" +
+                (state == State.Talking ? "  (" + totalFramesPlayed + " frames, " + (DateTime.Now - sessionStart).TotalSeconds.ToString("0.0") + "s)" : ""));
+            if (state == State.Talking && totalFramesPlayed == 0)
+                Console.WriteLine("[VOICE] WARNING: press got ZERO audio frames (BLE audio path dead?)");
+            var samples = dumpSamples;
+            StopVoice();
+            if (dumpEnabled && samples != null && samples.Count > 0) {
+                try {
+                    string path = System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory,
+                        "rt_dump_" + DateTime.Now.ToString("HHmmss") + ".wav");
+                    WriteWav(path, samples.ToArray(), SR);
+                    Console.WriteLine("[DUMP] saved " + samples.Count + " samples -> " + path);
+                } catch (Exception ex) { Console.WriteLine("[DUMP] save failed: " + ex.Message); }
             }
-            // Accumulate fragmented/merged notifications, decode complete frames
-            audioPending.AddRange(b);
-            while (audioPending.Count >= fs) {
-                byte[] frame = new byte[fs];
-                audioPending.CopyTo(0, frame, 0, fs);
-                audioPending.RemoveRange(0, fs);
-                DecodeFrame(frame, fs);
+        }
+        else if (op == 0x00 && b.Length >= 2 && b[1] == 0x00) {
+            Console.WriteLine("[VOICE] MIC_CLOSED");
+            StopVoice();
+            RequestBleRecovery("remote closed microphone session");
+        }
+        else if (op == 0x0B && b.Length >= 7) {
+            // CAPS_RESP: parse version, codec, frame size
+            int ver = (b[1] << 8) | b[2];
+            int fs = (b[5] << 8) | b[6];
+            if (fs > 0) frameSize = fs;
+            int codec = (b.Length >= 4) ? b[3] : 0;
+            Console.WriteLine("[ATVV] CAPS v" + ver + " codec=0x" + codec.ToString("X2") + " frame=" + frameSize);
+            caps.TrySetResult(true);
+        }
+        else if (op == 0x0A && b.Length >= 7) {
+            // AUDIO_SYNC: decoder resets predictor/stepIndex before next frame
+            int pred = (b[4] << 8) | b[5];
+            if (pred >= 32768) pred -= 65536;
+            syncPredictor = pred;
+            syncStepIndex = b[6];
+            syncPending = true;
+        }
+    }
+
+    static TypedEventHandler<GattCharacteristic, GattValueChangedEventArgs> MakeAudioHandler(int generation) {
+        return (s, e) => {
+            lock (bleState.SyncRoot) {
+                if (!bleState.IsCurrent(generation) || state != State.Talking) return;
+                HandleAudio(ToB(e.CharacteristicValue));
             }
         };
+    }
+
+    static void HandleAudio(byte[] b) {
+        int fs = frameSize;
+        // Fast path: exact frame, no pending fragments, no sync — identical to original behavior
+        if (audioPending.Count == 0 && b.Length == fs && !syncPending) {
+            DecodeFrame(b, fs);
+            return;
+        }
+        // Accumulate fragmented/merged notifications, decode complete frames
+        audioPending.AddRange(b);
+        while (audioPending.Count >= fs) {
+            byte[] frame = new byte[fs];
+            audioPending.CopyTo(0, frame, 0, fs);
+            audioPending.RemoveRange(0, fs);
+            DecodeFrame(frame, fs);
+        }
     }
 
     // Decode one complete ADPCM frame + post-process (declip, lowpass, AGC) + enqueue to VB-Cable
@@ -372,13 +482,24 @@ class RemoteMic {
 
     // ===== BLE helpers =====
     static async Task WriteCmd(byte[] data) {
-        var w = new DataWriter(); w.WriteBytes(data);
-        await AsT(chCmd.WriteValueAsync(w.DetachBuffer()));
+        var command = chCmd;
+        if (command == null) throw new InvalidOperationException("ATVV command channel unavailable");
+        using (var w = new DataWriter()) {
+            w.WriteBytes(data);
+            CheckGatt(await AsT(command.WriteValueAsync(w.DetachBuffer())), "ATVV command 0x" + data[0].ToString("X2"));
+        }
     }
-    static void HookEvent(object instance, Delegate handler) {
-        var mi = instance.GetType().GetMethod("add_ValueChanged",
+    static object HookEvent(object instance, Delegate handler) {
+        return HookEvent(instance, "add_ValueChanged", handler);
+    }
+    static object HookEvent(object instance, string adder, Delegate handler) {
+        return InvokeEvent(instance, adder, handler);
+    }
+    static object InvokeEvent(object instance, string method, object argument) {
+        var mi = instance.GetType().GetMethod(method,
             System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic);
-        mi.Invoke(instance, new object[] { handler });
+        if (mi == null) throw new MissingMethodException(instance.GetType().FullName, method);
+        return mi.Invoke(instance, new object[] { argument });
     }
     static Task<T> AsT<T>(IAsyncOperation<T> op) {
         var tcs = new TaskCompletionSource<T>();
