@@ -81,7 +81,7 @@
     {
       "id": "power", "name": "电源键", "vk": "0x82",
       "click": { "kind": "combo", "tap": true, "keys": "LALT+TAB" },
-      "hold":  { "kind": "taskview", "ms": 600 }
+      "hold":  { "kind": "taskview", "ms": 400 }
     }
   ]
 }

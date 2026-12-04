@@ -43,15 +43,15 @@ public static class RemoteCatalog {
 
     public static List<KeyBinding> DefaultBindings() {
         return new List<KeyBinding> {
-            Parse("电源键    = 0x82 -> TAP LALT+TAB | HOLD 600 -> TASKVIEW"),
+            Parse("电源键    = 0x82 -> TAP LALT+TAB | HOLD 400 -> TASKVIEW"),
             Parse("确定键    = 0x0D ->"),
             Parse("方向上    = 0x26 -> UP"),
             Parse("方向下    = 0x28 -> DOWN"),
             Parse("方向左    = 0x25 -> LEFT"),
             Parse("方向右    = 0x27 -> RIGHT"),
-            Parse("返回键    = 0x7E -> TAP LCTRL+Z | HOLD 600 -> TAP LCTRL+LSHIFT+Z"),
-            Parse("主页键    = 0x7F -> TAP LALT+X | HOLD 600 -> TAP LALT+F4"),
-            Parse("音量加    = 0x7C -> TAP BACK | REPEAT 600 100 -> TAP BACK"),
+            Parse("返回键    = 0x7E -> TAP LCTRL+Z | HOLD 400 -> TAP LCTRL+LSHIFT+Z"),
+            Parse("主页键    = 0x7F -> TAP LALT+X | HOLD 400 -> TAP LALT+F4"),
+            Parse("音量加    = 0x7C -> TAP BACK | REPEAT 400 100 -> TAP BACK"),
             Parse("音量减    = 0x7D -> DELETE"),
             Parse("菜单键    = 0x80 ->"),
             Parse("直播键    = 0x81 -> ESC")

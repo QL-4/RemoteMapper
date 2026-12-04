@@ -67,8 +67,8 @@ public sealed class KeyBinding {
 
 public static class KeyMapConfig {
     public const uint DefaultDoubleMs = 300;
-    public const uint DefaultHoldMs = 600;
-    public const uint DefaultRepeatDelay = 600;
+    public const uint DefaultHoldMs = 400;
+    public const uint DefaultRepeatDelay = 400;
     public const uint DefaultRepeatInterval = 100;
 
     static readonly Dictionary<string, ushort> KeyNames = BuildKeyNames();

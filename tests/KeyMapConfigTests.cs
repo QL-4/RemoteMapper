@@ -216,7 +216,7 @@ class KeyMapConfigTests {
         MappedKeyEvent[] repositoryActions;
 
         Equal(true, repositoryEngine.HandleTimed(0x7E, true, false, 100, out repositoryActions), "repository F15 short down");
-        Equal(true, repositoryEngine.HandleTimed(0x7E, false, false, 500, out repositoryActions), "repository F15 short up");
+        Equal(true, repositoryEngine.HandleTimed(0x7E, false, false, 200, out repositoryActions), "repository F15 short up");
         Equal((ushort)0xA2, repositoryActions[0].Combo[0], "repository F15 short LCTRL");
         Equal((ushort)0x5A, repositoryActions[0].Combo[1], "repository F15 short Z");
         Equal(true, repositoryEngine.HandleTimed(0x7E, true, false, 1000, out repositoryActions), "repository F15 long down");
@@ -226,7 +226,7 @@ class KeyMapConfigTests {
         repositoryEngine.HandleTimed(0x7E, false, false, 1900, out repositoryActions);
 
         Equal(true, repositoryEngine.HandleTimed(0x82, true, false, 2000, out repositoryActions), "repository F19 short down");
-        Equal(true, repositoryEngine.HandleTimed(0x82, false, false, 2500, out repositoryActions), "repository F19 short up");
+        Equal(true, repositoryEngine.HandleTimed(0x82, false, false, 2100, out repositoryActions), "repository F19 short up");
         Equal((ushort)0xA4, repositoryActions[0].Combo[0], "repository F19 short LALT");
         Equal((ushort)0x09, repositoryActions[0].Combo[1], "repository F19 short TAB");
         Equal(true, repositoryEngine.HandleTimed(0x82, true, false, 3000, out repositoryActions), "repository F19 long down");
